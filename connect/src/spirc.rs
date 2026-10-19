@@ -396,16 +396,19 @@ impl Spirc {
         Ok(self.commands.send(SpircCommand::Load(command))?)
     }
 
-    /// Adds a track, episode, album or playlist to the queue.
+    /// Adds a track, episode, local file, album or playlist to the queue.
     ///
     /// Does nothing if we are not the active device.
     ///
     /// For albums and playlists, all tracks/episodes are resolved and added to the queue.
+    /// Local files are resolved by this device's configured local file directories.
+    // Local support adapted from arlo (@spiraljng), commit 1f8d10a4c03b32d01030575cbf166ea999d513df.
     pub fn add_to_queue(&self, uri: SpotifyUri) -> Result<(), Error> {
         if !matches!(
             uri,
             SpotifyUri::Track { .. }
                 | SpotifyUri::Episode { .. }
+                | SpotifyUri::Local { .. }
                 | SpotifyUri::Album { .. }
                 | SpotifyUri::Playlist { .. }
         ) {
@@ -1638,33 +1641,48 @@ impl SpircTask {
     }
 
     async fn handle_add_to_queue(&mut self, uri: SpotifyUri) {
-        let track_uris: Vec<String> = match uri {
-            SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } => vec![uri.to_uri()],
-            SpotifyUri::Album { .. } | SpotifyUri::Playlist { .. } => {
-                match self.session.spclient().get_context(&uri.to_uri()).await {
-                    Ok(context) => context
-                        .pages
-                        .iter()
-                        .flat_map(|page| page.tracks.iter())
-                        .filter_map(|track| track.uri.clone())
-                        .collect(),
-                    Err(e) => {
-                        error!("failed to resolve context for {}: {e}", uri.item_type());
-                        return;
-                    }
-                }
+        let item_type = uri.item_type();
+        let tracks = match Self::resolve_queue_tracks(&self.session, uri).await {
+            Ok(tracks) => tracks,
+            Err(e) => {
+                error!("failed to resolve context for {item_type}: {e}");
+                return;
             }
-            _ => return,
         };
 
-        for track_uri in track_uris {
-            let track = ProvidedTrack {
-                uri: track_uri.clone(),
-                ..Default::default()
-            };
+        for track in tracks {
             self.connect_state.add_to_queue(track, true);
         }
         self.emit_set_queue_event();
+    }
+
+    async fn resolve_queue_tracks(
+        session: &Session,
+        uri: SpotifyUri,
+    ) -> Result<Vec<ProvidedTrack>, Error> {
+        let track_uris: Vec<String> = match uri {
+            SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } | SpotifyUri::Local { .. } => {
+                vec![uri.to_uri()]
+            }
+            SpotifyUri::Album { .. } | SpotifyUri::Playlist { .. } => session
+                .spclient()
+                .get_context(&uri.to_uri())
+                .await?
+                .pages
+                .iter()
+                .flat_map(|page| page.tracks.iter())
+                .filter_map(|track| track.uri.clone())
+                .collect(),
+            _ => return Err(Error::invalid_argument("uri")),
+        };
+
+        Ok(track_uris
+            .into_iter()
+            .map(|uri| ProvidedTrack {
+                uri,
+                ..Default::default()
+            })
+            .collect())
     }
 
     fn handle_preload_next_track(&mut self) {
@@ -1948,5 +1966,86 @@ impl SpircTask {
 impl Drop for SpircTask {
     fn drop(&mut self) {
         debug!("drop Spirc[{}]", self.spirc_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::SessionConfig;
+
+    fn local_uri() -> SpotifyUri {
+        SpotifyUri::Local {
+            artist: "Local Artist".to_owned(),
+            album_title: "Local Album".to_owned(),
+            track_title: "Local Track".to_owned(),
+            duration: Duration::from_secs(180),
+        }
+    }
+
+    #[test]
+    fn add_to_queue_sends_local_and_cloud_commands() {
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        let spirc = Spirc { commands };
+        let mut uris = vec![local_uri()];
+        for kind in ["track", "episode", "album", "playlist"] {
+            uris.push(
+                SpotifyUri::from_uri(&format!("spotify:{kind}:6rqhFgbbKwnb9MLmUQDhG6")).unwrap(),
+            );
+        }
+
+        for uri in uris {
+            spirc.add_to_queue(uri.clone()).unwrap();
+            match receiver.try_recv().unwrap() {
+                SpircCommand::AddToQueue(queued) => assert_eq!(queued, uri),
+                command => panic!("unexpected command: {command:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn add_to_queue_rejects_non_playable_contexts() {
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        let spirc = Spirc { commands };
+        for kind in ["artist", "show"] {
+            let uri =
+                SpotifyUri::from_uri(&format!("spotify:{kind}:6rqhFgbbKwnb9MLmUQDhG6")).unwrap();
+            assert!(spirc.add_to_queue(uri).is_err());
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_queue_tracks_resolve_without_a_connected_session() {
+        let session = Session::new(SessionConfig::default(), None);
+        let local_uri = local_uri();
+        let tracks = SpircTask::resolve_queue_tracks(&session, local_uri.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].uri, local_uri.to_uri());
+
+        let mut state = ConnectState::new(ConnectConfig::default(), &session);
+        for track in tracks {
+            state.add_to_queue(track, true);
+        }
+        assert_eq!(state.player().next_tracks.len(), 1);
+        assert_eq!(state.player().next_tracks[0].uri, local_uri.to_uri());
+        assert!(state.player().next_tracks[0].is_queue());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cloud_queue_tracks_keep_their_uri() {
+        let session = Session::new(SessionConfig::default(), None);
+        for kind in ["track", "episode"] {
+            let uri =
+                SpotifyUri::from_uri(&format!("spotify:{kind}:6rqhFgbbKwnb9MLmUQDhG6")).unwrap();
+            let tracks = SpircTask::resolve_queue_tracks(&session, uri.clone())
+                .await
+                .unwrap();
+            assert_eq!(tracks.len(), 1);
+            assert_eq!(tracks[0].uri, uri.to_uri());
+        }
     }
 }
